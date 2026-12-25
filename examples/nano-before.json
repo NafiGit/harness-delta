@@ -1,0 +1,9 @@
+{
+  "model": "Nano",
+  "harness": "before (reported)",
+  "composite": 31,
+  "subscores": {"FrontierCode": 19, "Terminal-Bench": 26, "SWE-Atlas": 48},
+  "cost_per_task_usd": 0.35,
+  "tokens_per_task": 17600000,
+  "minutes_per_task": null
+}
