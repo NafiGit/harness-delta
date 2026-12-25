@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>harness-delta</title>
+<style>
+:root{--bg:#fff;--fg:#1a1d21;--muted:#5b636d;--line:#d8dce1;--before:#9aa3ad;--after:#2563c9;--warn-bg:#fff4d6;--warn-line:#b7791f}
+@media (prefers-color-scheme:dark){:root{--bg:#14171a;--fg:#e8eaed;--muted:#a0a8b2;--line:#333a42;--before:#6b747f;--after:#6ea8ff;--warn-bg:#35290d;--warn-line:#d69e2e}}
+body{background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif;max-width:860px;margin:0 auto;padding:20px}
+.inputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+textarea{box-sizing:border-box;width:100%;height:250px;font:13px/1.4 ui-monospace,monospace;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:8px}
+button{font:inherit;padding:7px 18px;margin:10px 10px 0 0;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
+input{font:inherit;width:5em;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:4px}
+.sample{color:var(--muted);border-left:3px solid var(--after);padding-left:10px}
+.metric{border-top:1px solid var(--line);padding:10px 0;overflow-wrap:anywhere}
+.head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.bar{display:grid;grid-template-columns:4em 1fr 7em;gap:8px;align-items:center;color:var(--muted);font-size:13px}
+.fill{height:10px;border-radius:3px;background:var(--before)}
+.bar.after .fill{background:var(--after)}
+.flag{background:var(--warn-bg);border-left:3px solid var(--warn-line);padding:7px 10px;margin:6px 0;overflow-wrap:anywhere}
+#error{color:#d14343;font-weight:600;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>harness-delta</h1>
+<p>A coding-agent benchmark score belongs to a model and harness pair. Paste two runs of the same model to see what the harness change gained and what it cost.</p>
+<p class="sample"><strong>Reported sample data</strong> is prefilled: Artificial Analysis Coding Agent Index figures, via Mistral announcement (Dec 24 2026). Edit or replace it.</p>
+<div class="inputs">
+<label>Before
+<textarea id="before" spellcheck="false">{
+  "model": "Nano",
+  "harness": "before (reported)",
+  "composite": 31,
+  "subscores": {"FrontierCode": 19, "Terminal-Bench": 26, "SWE-Atlas": 48},
+  "cost_per_task_usd": 0.35,
+  "tokens_per_task": 17600000,
+  "minutes_per_task": null
+}</textarea></label>
+<label>After
+<textarea id="after" spellcheck="false">{
+  "model": "Nano",
+  "harness": "after (reported)",
+  "composite": 42,
+  "subscores": {"FrontierCode": 23, "Terminal-Bench": 40, "SWE-Atlas": 62},
+  "cost_per_task_usd": 0.42,
+  "tokens_per_task": 23200000,
+  "minutes_per_task": 26.5
+}</textarea></label>
+</div>
+<button id="go" type="button">Compare</button>
+<label>Flag cost or token rises of at least <input id="threshold" type="number" min="0" value="15">%</label>
+<div id="error" role="alert"></div>
+<div id="out" aria-live="polite"></div>
+
+<script id="logic">
+// Mirrors compare() in harness_delta.py; the test suite checks that they agree.
+const METRICS = [["cost_per_task_usd", "Cost per task (USD)"],
+  ["tokens_per_task", "Tokens per task"], ["minutes_per_task", "Minutes per task"]];
+const KNOWN = ["model", "harness", "weights_changed", "composite", "subscores", ...METRICS.map(m => m[0])];
+const isObject = v => v !== null && typeof v === "object" && !Array.isArray(v);
+const clean = v => v === null ? null : Number(v.toFixed(10));
+
+function number(v, where, allowNegative = true) {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "number") throw new Error(`${where} must be a number or null`);
+  if (!(v >= -1e15 && v <= 1e15)) throw new Error(`${where} must be finite and within +/-1e15`);
+  if (v < 0 && !allowNegative) throw new Error(`${where} must not be negative`);
+  return v;
+}
+
+function validate(run, label) {
+  if (!isObject(run)) throw new Error(`${label}: top level must be a JSON object`);
+  const out = {};
+  for (const key of ["model", "harness"]) {
+    const v = run[key] ?? null;
+    if (v !== null && typeof v !== "string") throw new Error(`${label}.${key} must be a string`);
+    out[key] = (v ?? "").trim() || null;
+  }
+  const weights = run.weights_changed ?? null;
+  if (weights !== null && typeof weights !== "boolean") throw new Error(`${label}.weights_changed must be true or false`);
+  out.weights_changed = weights === true;
+  out.composite = number(run.composite, `${label}.composite`);
+  const subs = run.subscores ?? {};
+  if (!isObject(subs)) throw new Error(`${label}.subscores must be an object of name: number`);
+  // A Map, so names such as "constructor" never hit Object.prototype.
+  out.subscores = new Map(Object.keys(subs).map(n => [n, number(subs[n], `${label}.subscores.${n}`)]));
+  for (const [key] of METRICS) out[key] = number(run[key], `${label}.${key}`, false);
+  out.unknown = Object.keys(run).filter(k => !KNOWN.includes(k)).sort();
+  return out;
+}
+
+function change(before, after) {
+  let delta = null, pct = null;
+  if (before !== null && after !== null) {
+    delta = clean(after - before);
+    if (before !== 0) pct = clean((after - before) / Math.abs(before) * 100);
+  }
+  return {before, after, delta, pct};
+}
+
+function compare(beforeRun, afterRun, threshold = 15) {
+  const b = validate(beforeRun, "before"), a = validate(afterRun, "after");
+  const flags = [], notes = [];
+  const flag = (code, message) => flags.push({code, message});
+  const composite = change(b.composite, a.composite);
+  const names = [...new Set([...b.subscores.keys(), ...a.subscores.keys()])];
+  const subscores = names.map(n => ({name: n, ...change(b.subscores.get(n) ?? null, a.subscores.get(n) ?? null)}));
+  const metrics = {};
+  for (const [key] of METRICS) metrics[key] = change(b[key], a[key]);
+  const scoreDelta = composite.delta, costDelta = metrics.cost_per_task_usd.delta;
+
+  const gained = scoreDelta !== null && scoreDelta > 0 && costDelta !== null ? clean(costDelta / scoreDelta) : null;
+  const perPoint = {};
+  for (const [side, run] of [["before", b], ["after", a]]) {
+    const score = run.composite, cost = run.cost_per_task_usd;
+    perPoint[side] = score !== null && score > 0 && cost !== null ? clean(cost / score) : null;
+  }
+
+  if (b.model === null || a.model === null) notes.push("Model is missing on one or both sides, so same-model cannot be checked.");
+  else if (b.model !== a.model) flag("model_changed", `Models differ (${b.model} vs ${a.model}): this is not a harness comparison.`);
+  if (b.harness !== null && b.harness === a.harness) notes.push("Both runs name the same harness.");
+  const weightsChanged = b.weights_changed || a.weights_changed;
+  if (weightsChanged) flag("weights_changed", "Index weights changed: the composite delta is not a pure harness comparison.");
+  const uneven = subscores.filter(s => (s.before === null) !== (s.after === null)).map(s => s.name);
+  if (uneven.length) flag("subscores_mismatch", `Subscores present on only one side: ${uneven.join(", ")}. The composites may not measure the same thing.`);
+
+  if (scoreDelta !== null && scoreDelta < 0) flag("score_down", "Composite score went down.");
+  for (const [key, word] of [["cost_per_task_usd", "cost"], ["tokens_per_task", "tokens"]]) {
+    const m = metrics[key];
+    if (scoreDelta === null || m.delta === null || m.delta <= 0) continue;
+    if (m.pct !== null && m.pct < threshold - 1e-9) continue;
+    const rise = m.pct === null ? "from zero" : `${m.pct.toFixed(1)}%`;
+    if (scoreDelta > 0) flag(`score_up_${word}_up`, `Score rose, but ${word} per task also rose ${rise}.`);
+    else flag(`${word}_up_no_gain`, `${word[0].toUpperCase() + word.slice(1)} per task rose ${rise} with no composite gain.`);
+  }
+
+  const shared = subscores.filter(s => s.delta !== null);
+  const gains = shared.filter(s => s.delta > 0);
+  if (shared.length >= 2 && gains.length && (scoreDelta === null || scoreDelta > 0)) {
+    const top = gains.reduce((x, y) => y.delta > x.delta ? y : x);
+    const share = top.delta / gains.reduce((t, s) => t + s.delta, 0);
+    if (share >= 0.8 - 1e-9) flag("single_subscore_gain", `${top.name} accounts for ${(share * 100).toFixed(0)}% of all subscore gains.`);
+  }
+
+  const missing = [["composite", composite], ...METRICS.map(([k]) => [k, metrics[k]])]
+    .filter(([, c]) => c.delta === null).map(([n]) => n);
+  if (missing.length) notes.push(`No delta (value missing on one or both sides): ${missing.join(", ")}.`);
+  for (const [side, run] of [["before", b], ["after", a]])
+    if (run.unknown.length) notes.push(`Ignored unknown keys in ${side}: ${run.unknown.join(", ")}.`);
+
+  return {model: {before: b.model, after: a.model}, harness: {before: b.harness, after: a.harness},
+    weights_changed: weightsChanged, composite, subscores, ...metrics,
+    cost_per_point_gained_usd: gained, cost_per_point_usd: perPoint, flags, notes};
+}
+</script>
+
+<script id="ui">
+const $ = id => document.getElementById(id);
+
+// All user text goes in through textContent, never innerHTML.
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function fmt(v, unit, signed) {
+  if (v === null) return "n/a";
+  const sign = v < 0 ? "-" : signed && v > 0 ? "+" : "";
+  let size = Math.abs(v), suffix = "";
+  if (unit === "tokens") {
+    for (const [scale, letter] of [[1e9, "B"], [1e6, "M"], [1e3, "k"]])
+      if (size >= scale) { size /= scale; suffix = letter; break; }
+  }
+  const text = size >= 100 ? size.toLocaleString("en-US", {maximumFractionDigits: 2}) : String(Number(size.toPrecision(4)));
+  return sign + (unit === "usd" ? "$" : "") + text + suffix;
+}
+
+function metric(label, c, unit, max) {
+  const box = el("div", undefined, "metric"), head = el("div", undefined, "head");
+  const pct = c.pct === null ? "" : ` (${c.pct > 0 ? "+" : ""}${c.pct.toFixed(1)}%)`;
+  head.append(el("strong", label), el("span", c.delta === null ? "delta n/a" : fmt(c.delta, unit, true) + pct));
+  box.append(head);
+  const top = max ?? Math.max(c.before ?? 0, c.after ?? 0);
+  for (const side of ["before", "after"]) {
+    const row = el("div", undefined, "bar " + side), track = el("div"), fill = el("div", undefined, "fill");
+    fill.style.width = (c[side] > 0 && top > 0 ? c[side] / top * 100 : 0) + "%";
+    track.append(fill);
+    row.append(el("span", side), track, el("span", fmt(c[side], unit)));
+    box.append(row);
+  }
+  return box;
+}
+
+function parse(id) {
+  try { return JSON.parse($(id).value); }
+  catch (e) { throw new Error(`${id}: invalid JSON (${e.message})`); }
+}
+
+function run() {
+  const out = $("out");
+  out.replaceChildren();
+  $("error").textContent = "";
+  let r;
+  try {
+    const threshold = $("threshold").value.trim() === "" ? NaN : Number($("threshold").value);
+    if (!(threshold >= 0 && threshold <= 1e15)) throw new Error("Threshold must be a number, 0 or higher.");
+    r = compare(parse("before"), parse("after"), threshold);
+  } catch (e) { $("error").textContent = e.message; return; }
+
+  const pair = k => r[k].before === r[k].after ? r[k].before ?? "?" : `${r[k].before ?? "?"} → ${r[k].after ?? "?"}`;
+  out.append(el("h2", "Red flags"));
+  if (!r.flags.length) out.append(el("p", "none"));
+  for (const f of r.flags) out.append(el("div", f.message, "flag"));
+  out.append(el("h2", "Deltas"), el("p", `Model: ${pair("model")} | Harness: ${pair("harness")}`));
+  out.append(el("p", `Extra cost per task for each composite point gained: ${fmt(r.cost_per_point_gained_usd, "usd")}`));
+  out.append(el("p", `Cost per task divided by composite: ${fmt(r.cost_per_point_usd.before, "usd")} before, ${fmt(r.cost_per_point_usd.after, "usd")} after`));
+  // Composite and subscores share one scale so their bars are comparable.
+  const max = Math.max(0, ...[r.composite, ...r.subscores].flatMap(s => [s.before ?? 0, s.after ?? 0]));
+  out.append(metric("Composite", r.composite, "", max));
+  for (const s of r.subscores) out.append(metric(s.name, s, "", max));
+  const units = {cost_per_task_usd: "usd", tokens_per_task: "tokens"};
+  for (const [key, label] of METRICS) out.append(metric(label, r[key], units[key]));
+  if (r.notes.length) {
+    const list = el("ul");
+    for (const n of r.notes) list.append(el("li", n));
+    out.append(el("h2", "Notes"), list);
+  }
+}
+
+$("go").addEventListener("click", run);
+run();
+</script>
+</body>
+</html>
